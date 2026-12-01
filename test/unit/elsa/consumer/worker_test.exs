@@ -96,7 +96,8 @@ defmodule Elsa.Consumer.WorkerTest do
       {:brod_consumer, [], [unsubscribe: fn _, _ -> :ok end, subscribe: fn _, _, _ -> :ok end, ack: fn _, _ -> :ok end]}
     ]) do
       consumer_pid = spawn(fn -> :ok end)
-      state = build_worker_state(consumer_pid: consumer_pid)
+      # retry_base_delay: 0 makes the backoff timer fire immediately so tests stay fast.
+      state = build_worker_state(consumer_pid: consumer_pid, config: [retry_base_delay: 0])
 
       messages =
         kafka_message_set(
@@ -111,20 +112,55 @@ defmodule Elsa.Consumer.WorkerTest do
       {:ok, state: state, consumer_pid: consumer_pid, messages: messages}
     end
 
-    test "rewinds the consumer to the given offset without acking", %{
+    test "unsubscribes at once and re-subscribes at the offset only when the backoff timer fires", %{
       state: state,
       consumer_pid: consumer_pid,
       messages: messages
     } do
       set_handler(fn _messages -> {:retry, 14} end)
 
-      assert {:noreply, new_state} = Worker.handle_info({consumer_pid, messages}, state)
+      assert {:noreply, waiting} = Worker.handle_info({consumer_pid, messages}, state)
 
-      assert new_state.offset == 14
+      assert waiting.offset == 14
+      assert waiting.retry_attempts == 1
       assert_called_exactly(:brod_consumer.unsubscribe(consumer_pid, self()), 1)
-      assert_called_exactly(:brod_consumer.subscribe(consumer_pid, self(), begin_offset: 14), 1)
+      assert_not_called(:brod_consumer.subscribe(:_, :_, :_))
       assert_not_called(Acknowledger.ack(:_, :_, :_, :_, :_))
       assert_not_called(:brod_consumer.ack(:_, :_))
+
+      assert_receive {:resubscribe, ref}
+      assert ref == waiting.retry_ref
+
+      assert {:noreply, resumed} = Worker.handle_info({:resubscribe, ref}, waiting)
+      assert resumed.retry_ref == nil
+      # the consumer config (here just the backoff setting) is passed through to brod with the offset
+      assert_called_exactly(:brod_consumer.subscribe(consumer_pid, self(), begin_offset: 14, retry_base_delay: 0), 1)
+    end
+
+    test "ignores a resubscribe timer that is no longer current", %{state: state} do
+      state = %{state | retry_ref: make_ref()}
+
+      assert {:noreply, ^state} = Worker.handle_info({:resubscribe, make_ref()}, state)
+      assert_not_called(:brod_consumer.subscribe(:_, :_, :_))
+    end
+
+    test "counts consecutive retries and resets the count on an ack", %{
+      state: state,
+      consumer_pid: consumer_pid,
+      messages: messages
+    } do
+      set_handler(fn _messages -> {:retry, 13} end)
+      assert {:noreply, first} = Worker.handle_info({consumer_pid, messages}, state)
+      assert {:noreply, resumed} = Worker.handle_info({:resubscribe, first.retry_ref}, first)
+
+      assert {:noreply, second} = Worker.handle_info({consumer_pid, messages}, resumed)
+      assert second.retry_attempts == 2
+
+      # switch the handler to acking
+      Agent.update(Elsa.Consumer.WorkerTest, fn _ -> fn _messages -> :ack end end)
+
+      assert {:noreply, acked} = Worker.handle_info({consumer_pid, messages}, second)
+      assert acked.retry_attempts == 0
     end
 
     test "drops message sets brod already sent past the retry offset", %{
@@ -192,12 +228,35 @@ defmodule Elsa.Consumer.WorkerTest do
       messages: messages
     } do
       set_handler(fn _messages -> {:retry, 13} end)
-      state = %{state | config: [subscribe_delay: 0]}
+      state = %{state | config: [retry_base_delay: 0, subscribe_delay: 0]}
 
-      with_mock :brod_consumer, unsubscribe: fn _, _ -> :ok end, subscribe: fn _, _, _ -> {:error, :no_leader} end do
+      assert {:noreply, waiting} = Worker.handle_info({consumer_pid, messages}, state)
+
+      with_mock :brod_consumer, subscribe: fn _, _, _ -> {:error, :no_leader} end do
         assert {:stop, {:resubscribe_failed, :failed_subscription}, _} =
-                 Worker.handle_info({consumer_pid, messages}, state)
+                 Worker.handle_info({:resubscribe, waiting.retry_ref}, waiting)
       end
+    end
+  end
+
+  describe "backoff_delay/2" do
+    test "stays within 0..min(max, base * 2^attempts)" do
+      config = [retry_base_delay: 100, retry_max_delay: 5_000]
+
+      for {attempts, cap} <- [{0, 100}, {1, 200}, {2, 400}, {5, 3_200}, {6, 5_000}, {40, 5_000}],
+          _ <- 1..200 do
+        delay = Worker.backoff_delay(attempts, config)
+        assert delay >= 0 and delay <= cap, "attempt #{attempts}: #{delay} not in 0..#{cap}"
+      end
+    end
+
+    test "is jittered rather than a fixed delay" do
+      delays = for _ <- 1..200, do: Worker.backoff_delay(3, retry_base_delay: 1_000, retry_max_delay: 30_000)
+      assert length(Enum.uniq(delays)) > 1
+    end
+
+    test "is always 0 with a base delay of 0" do
+      assert Worker.backoff_delay(10, retry_base_delay: 0) == 0
     end
   end
 
