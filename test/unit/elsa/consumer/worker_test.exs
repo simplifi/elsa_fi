@@ -125,8 +125,6 @@ defmodule Elsa.Consumer.WorkerTest do
       assert waiting.retry_attempts == 1
       assert_called_exactly(:brod_consumer.unsubscribe(consumer_pid, self()), 1)
       assert_not_called(:brod_consumer.subscribe(:_, :_, :_))
-      assert_not_called(Acknowledger.ack(:_, :_, :_, :_, :_))
-      assert_not_called(:brod_consumer.ack(:_, :_))
 
       assert_receive {:resubscribe, ref}
       assert ref == waiting.retry_ref
@@ -135,6 +133,88 @@ defmodule Elsa.Consumer.WorkerTest do
       assert resumed.retry_ref == nil
       # the consumer config (here just the backoff setting) is passed through to brod with the offset
       assert_called_exactly(:brod_consumer.subscribe(consumer_pid, self(), begin_offset: 14, retry_base_delay: 0), 1)
+    end
+
+    test "acks the offset below the retry offset, since the handler is saying those are done", %{
+      state: state,
+      consumer_pid: consumer_pid,
+      messages: messages
+    } do
+      set_handler(fn _messages -> {:retry, 14} end)
+
+      assert {:noreply, _} = Worker.handle_info({consumer_pid, messages}, state)
+
+      # 13 is done, 14 (the retry offset) is not: committing 13 means a restart resumes at 14
+      assert_called_exactly(Acknowledger.ack(:test_name, "test-topic", 0, 5, 13), 1)
+      assert_called_exactly(Acknowledger.ack(:_, :_, :_, :_, :_), 1)
+      assert_not_called(:brod_consumer.ack(:_, :_))
+    end
+
+    test "acks through the consumer for a simple consumer (no generation_id)", %{
+      state: state,
+      consumer_pid: consumer_pid,
+      messages: messages
+    } do
+      set_handler(fn _messages -> {:retry, 14} end)
+
+      assert {:noreply, _} = Worker.handle_info({consumer_pid, messages}, %{state | generation_id: nil})
+
+      assert_called_exactly(:brod_consumer.ack(consumer_pid, 13), 1)
+      assert_not_called(Acknowledger.ack(:_, :_, :_, :_, :_))
+    end
+
+    test "acks nothing when retrying from the first offset of the batch", %{
+      state: state,
+      consumer_pid: consumer_pid,
+      messages: messages
+    } do
+      set_handler(fn _messages -> {:retry, 13} end)
+
+      assert {:noreply, _} = Worker.handle_info({consumer_pid, messages}, state)
+
+      assert_not_called(Acknowledger.ack(:_, :_, :_, :_, :_))
+      assert_not_called(:brod_consumer.ack(:_, :_))
+    end
+
+    test "never acks offset -1 when retrying from offset 0", %{state: state, consumer_pid: consumer_pid} do
+      set_handler(fn _messages -> {:retry, 0} end)
+
+      batch_from_zero =
+        kafka_message_set(
+          topic: "test-topic",
+          partition: 0,
+          messages: [kafka_message(offset: 0, key: "k", value: "v0"), kafka_message(offset: 1, key: "k", value: "v1")]
+        )
+
+      assert {:noreply, %{offset: 0}} = Worker.handle_info({consumer_pid, batch_from_zero}, state)
+
+      assert_not_called(Acknowledger.ack(:_, :_, :_, :_, :_))
+      assert_not_called(:brod_consumer.ack(:_, :_))
+    end
+
+    test "acks nothing when retrying from before the batch (those offsets belong to an earlier batch)", %{
+      state: state,
+      consumer_pid: consumer_pid,
+      messages: messages
+    } do
+      set_handler(fn _messages -> {:retry, 10} end)
+
+      assert {:noreply, %{offset: 10}} = Worker.handle_info({consumer_pid, messages}, state)
+
+      assert_not_called(Acknowledger.ack(:_, :_, :_, :_, :_))
+      assert_not_called(:brod_consumer.ack(:_, :_))
+    end
+
+    test "does not ack when the retry is rejected for being past the batch", %{
+      state: state,
+      consumer_pid: consumer_pid,
+      messages: messages
+    } do
+      set_handler(fn _messages -> {:retry, 20} end)
+
+      assert_raise ArgumentError, fn -> Worker.handle_info({consumer_pid, messages}, state) end
+
+      assert_not_called(Acknowledger.ack(:_, :_, :_, :_, :_))
     end
 
     test "ignores a resubscribe timer that is no longer current", %{state: state} do

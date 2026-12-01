@@ -156,6 +156,7 @@ defmodule Elsa.Consumer.Worker do
 
       {:retry, offset, new_handler_state} when is_integer(offset) and offset >= 0 ->
         validate_retry_offset!(offset, transformed_messages)
+        ack_before_retry(offset, transformed_messages, topic, partition, state)
         retry_from(offset, %{state | handler_state: new_handler_state})
 
       {:continue, new_handler_state} ->
@@ -247,8 +248,23 @@ defmodule Elsa.Consumer.Worker do
     :ok
   end
 
+  # Retrying from `offset` means everything before it is done, so ack the offset just below it when
+  # that is part of the batch just handled (a restart before the retry succeeds then resumes at
+  # `offset` rather than replaying the handled prefix). Like any ack it also commits everything
+  # below it. Nothing is acked when `offset` is the first offset of the batch.
+  defp ack_before_retry(offset, messages, topic, partition, state) do
+    first = messages |> List.first() |> Map.get(:offset)
+
+    if offset - 1 >= first do
+      ack_messages(topic, partition, offset - 1, state)
+    end
+
+    :ok
+  end
+
   # Rewinds the consumer to `offset` so messages are delivered again from there, in order,
-  # before anything newer. Nothing is acked, so the committed offset does not move.
+  # before anything newer. Nothing at or after `offset` is acked, so the committed offset does not
+  # move past it (see `ack_before_retry/5` for what is acked below it).
   #
   # The consumer is unsubscribed straight away, so brod sends nothing more, and re-subscribed
   # later by a `:resubscribe` message after an exponential backoff with jitter (see
