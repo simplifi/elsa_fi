@@ -52,6 +52,8 @@ defmodule Elsa.Consumer.Worker do
   @subscribe_delay 200
   @subscribe_retries 20
   @start_failure_delay 5_000
+  @retry_base_delay 200
+  @retry_max_delay 30_000
 
   defmodule State do
     @moduledoc """
@@ -67,7 +69,9 @@ defmodule Elsa.Consumer.Worker do
       :handler_init_args,
       :handler_state,
       :config,
-      :consumer_pid
+      :consumer_pid,
+      :retry_ref,
+      retry_attempts: 0
     ]
   end
 
@@ -141,14 +145,19 @@ defmodule Elsa.Consumer.Worker do
       {ack, new_handler_state} when ack in [:ack, :acknowledge] ->
         offset = transformed_messages |> List.last() |> Map.get(:offset)
         ack_messages(topic, partition, offset, state)
-        {:noreply, %{state | offset: offset, handler_state: new_handler_state}}
+        {:noreply, %{state | offset: offset, handler_state: new_handler_state, retry_attempts: 0}}
 
       {ack, offset, new_handler_state} when ack in [:ack, :acknowledge] ->
         ack_messages(topic, partition, offset, state)
-        {:noreply, %{state | offset: offset, handler_state: new_handler_state}}
+        {:noreply, %{state | offset: offset, handler_state: new_handler_state, retry_attempts: 0}}
 
       {no_ack, new_handler_state} when no_ack in [:no_ack, :noop] ->
         {:noreply, %{state | handler_state: new_handler_state}}
+
+      {:retry, offset, new_handler_state} when is_integer(offset) and offset >= 0 ->
+        validate_retry_offset!(offset, transformed_messages)
+        ack_before_retry(offset, transformed_messages, topic, partition, state)
+        retry_from(offset, %{state | handler_state: new_handler_state})
 
       {:continue, new_handler_state} ->
         offset = transformed_messages |> List.last() |> Map.get(:offset)
@@ -189,6 +198,18 @@ defmodule Elsa.Consumer.Worker do
     {:noreply, state}
   end
 
+  def handle_info({:resubscribe, ref}, %{retry_ref: ref} = state) do
+    new_state = %{state | retry_ref: nil}
+
+    case subscribe(state.consumer_pid, new_state) do
+      :ok -> {:noreply, new_state}
+      {:error, reason} -> {:stop, {:resubscribe_failed, reason}, state}
+    end
+  end
+
+  # A timer from a retry that has since been superseded.
+  def handle_info({:resubscribe, _stale_ref}, state), do: {:noreply, state}
+
   def handle_info({:EXIT, _pid, reason}, state) do
     {:stop, reason, state}
   end
@@ -209,6 +230,85 @@ defmodule Elsa.Consumer.Worker do
 
   defp send_messages_to_handler(messages, state) do
     state.handler.handle_messages(messages, state.handler_state)
+  end
+
+  # A retry may rewind to any offset up to the last one in the batch just handled: the handler has
+  # seen everything up to there. Past it would skip messages it has never seen (they would never
+  # be redelivered, and a later ack would commit over them), so fail loudly instead.
+  defp validate_retry_offset!(offset, messages) do
+    first = messages |> List.first() |> Map.get(:offset)
+    last = messages |> List.last() |> Map.get(:offset)
+
+    if offset > last do
+      raise ArgumentError,
+            "cannot retry from offset #{offset}: the batch just handled covers offsets #{first}..#{last}, " <>
+              "so retrying from #{offset} would skip offsets #{last + 1}..#{offset - 1} that were never handled"
+    end
+
+    :ok
+  end
+
+  # Retrying from `offset` means everything before it is done, so ack the offset just below it when
+  # that is part of the batch just handled (a restart before the retry succeeds then resumes at
+  # `offset` rather than replaying the handled prefix). Like any ack it also commits everything
+  # below it. Nothing is acked when `offset` is the first offset of the batch.
+  defp ack_before_retry(offset, messages, topic, partition, state) do
+    first = messages |> List.first() |> Map.get(:offset)
+
+    if offset - 1 >= first do
+      ack_messages(topic, partition, offset - 1, state)
+    end
+
+    :ok
+  end
+
+  # Rewinds the consumer to `offset` so messages are delivered again from there, in order,
+  # before anything newer. Nothing at or after `offset` is acked, so the committed offset does not
+  # move past it (see `ack_before_retry/5` for what is acked below it).
+  #
+  # The consumer is unsubscribed straight away, so brod sends nothing more, and re-subscribed
+  # later by a `:resubscribe` message after an exponential backoff with jitter (see
+  # `backoff_delay/2`). Waiting with `Process.send_after/3` rather than sleeping keeps the worker
+  # responsive (exit signals, shutdown) while it waits, and the consumer-side pause means a
+  # handler that keeps failing does not spin.
+  #
+  # Order matters: once unsubscribe returns brod sends no more message sets, so everything it
+  # already sent (prefetched batches past `offset`) is in our mailbox and can be dropped
+  # safely. Flushing after re-subscribing could discard the fresh fetch instead.
+  defp retry_from(offset, state) do
+    :ok = :brod_consumer.unsubscribe(state.consumer_pid, self())
+    :ok = drop_pending_from(state.consumer_pid)
+
+    delay = backoff_delay(state.retry_attempts, state.config)
+    ref = make_ref()
+    Process.send_after(self(), {:resubscribe, ref}, delay)
+
+    Logger.info(
+      "Retrying topic #{state.topic} partition #{state.partition} from offset #{offset} " <>
+        "(retry #{state.retry_attempts + 1}) in #{delay}ms"
+    )
+
+    {:noreply, %{state | offset: offset, retry_attempts: state.retry_attempts + 1, retry_ref: ref}}
+  end
+
+  @doc false
+  # Exponential backoff with full jitter: a random delay between 0 and
+  # `min(max, base * 2^attempts)`. Jitter stops every partition's worker retrying in lockstep
+  # when a shared downstream dependency fails. Tunable with the `:retry_base_delay` and
+  # `:retry_max_delay` (milliseconds) keys of the consumer `config`.
+  def backoff_delay(attempts, config) do
+    base = Keyword.get(config, :retry_base_delay, @retry_base_delay)
+    max = Keyword.get(config, :retry_max_delay, @retry_max_delay)
+    cap = min(max, base * Integer.pow(2, min(attempts, 30)))
+    :rand.uniform(cap + 1) - 1
+  end
+
+  defp drop_pending_from(consumer_pid) do
+    receive do
+      {^consumer_pid, _} -> drop_pending_from(consumer_pid)
+    after
+      0 -> :ok
+    end
   end
 
   defp ack_messages(_topic, _partition, offset, %{generation_id: nil} = state) do
