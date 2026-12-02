@@ -277,7 +277,7 @@ defmodule Elsa.Consumer.Worker do
   # safely. Flushing after re-subscribing could discard the fresh fetch instead.
   defp retry_from(offset, state) do
     :ok = :brod_consumer.unsubscribe(state.consumer_pid, self())
-    :ok = flush_message_sets(state.consumer_pid)
+    :ok = drop_pending_from(state.consumer_pid)
 
     delay = backoff_delay(state.retry_attempts, state.config)
     ref = make_ref()
@@ -303,9 +303,9 @@ defmodule Elsa.Consumer.Worker do
     :rand.uniform(cap + 1) - 1
   end
 
-  defp flush_message_sets(consumer_pid) do
+  defp drop_pending_from(consumer_pid) do
     receive do
-      {^consumer_pid, _} -> flush_message_sets(consumer_pid)
+      {^consumer_pid, _} -> drop_pending_from(consumer_pid)
     after
       0 -> :ok
     end

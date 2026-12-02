@@ -263,6 +263,30 @@ defmodule Elsa.Consumer.WorkerTest do
       assert_received {^other_pid, _}
     end
 
+    test "a stale offset_out_of_range from brod does not stop the retry from resuming at the retry offset", %{
+      state: state,
+      consumer_pid: consumer_pid,
+      messages: messages
+    } do
+      state = %{state | config: [retry_base_delay: 0, begin_offset: :latest]}
+      set_handler(fn _messages -> {:retry, 14} end)
+
+      # While the handler was working on 13..14, brod was prefetching further ahead, hit a
+      # missing offset, and sent this error. It is already in the worker's mailbox when the
+      # handler returns the retry.
+      send(self(), {consumer_pid, kafka_fetch_error(error_code: :offset_out_of_range)})
+
+      assert {:noreply, waiting} = Worker.handle_info({consumer_pid, messages}, state)
+
+      # Let the worker handle whatever is left in its mailbox, in order, like the GenServer
+      # would: any leftover brod messages, then the backoff timer.
+      run_mailbox(waiting)
+
+      # The only subscribe should be the retry's, at 14. Without the fix, the stale error
+      # resubscribes at :latest and then the timer subscribes at :latest again: 14 is skipped.
+      assert subscribed_offsets() == [14]
+    end
+
     test "retrying past the end of the batch is rejected, because it would skip messages", %{
       state: state,
       consumer_pid: consumer_pid,
@@ -457,6 +481,24 @@ defmodule Elsa.Consumer.WorkerTest do
 
   defp set_handler(handler) do
     start_supervised(%{id: :agent1, start: {Agent, :start_link, [fn -> handler end, [name: __MODULE__]]}})
+  end
+
+  # Feeds every message in the test process's mailbox to Worker.handle_info/2, one at a time,
+  # until nothing arrives for 100ms (long enough for a 0ms backoff timer to fire).
+  defp run_mailbox(state) do
+    receive do
+      msg ->
+        {:noreply, state} = Worker.handle_info(msg, state)
+        run_mailbox(state)
+    after
+      100 -> state
+    end
+  end
+
+  # The begin_offset of every :brod_consumer.subscribe call, in order.
+  defp subscribed_offsets do
+    for {_pid, {:brod_consumer, :subscribe, [_consumer, _subscriber, opts]}, _result} <- call_history(:brod_consumer),
+        do: Keyword.fetch!(opts, :begin_offset)
   end
 end
 
