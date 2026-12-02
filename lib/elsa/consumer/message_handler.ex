@@ -15,6 +15,10 @@ defmodule Elsa.Consumer.MessageHandler do
       order, before anything newer. The offsets of this batch below `offset` are acked
       automatically (like any ack, that also commits everything below them), so a restart
       resumes at `offset`.
+      Don't combine `:retry` with manual acks (`Elsa.Group.Acknowledger.ack/2`,
+      `Elsa.Consumer.ack/4`) on the same partition: a manual ack at or past `offset` commits
+      over the retry point, and a restart before the retry succeeds skips those messages. Ack
+      through the return value instead.
       Use the first offset of the batch to redeliver all of it. The
       offset can be at most the last offset of the batch just handled; retrying past it would
       skip messages never seen, and raises `ArgumentError`. Redelivery waits for an
