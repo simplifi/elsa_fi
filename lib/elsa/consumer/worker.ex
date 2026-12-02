@@ -305,7 +305,7 @@ defmodule Elsa.Consumer.Worker do
 
   defp flush_message_sets(consumer_pid) do
     receive do
-      {^consumer_pid, kafka_message_set()} -> flush_message_sets(consumer_pid)
+      {^consumer_pid, _} -> flush_message_sets(consumer_pid)
     after
       0 -> :ok
     end
