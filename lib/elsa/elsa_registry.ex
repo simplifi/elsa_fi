@@ -142,7 +142,11 @@ defmodule Elsa.ElsaRegistry do
 
   # Gives the process a local name so it is identifiable in observer. Skipped when
   # the pid already has a name (e.g. the brod client) or the name is taken.
-  defp register_local_name(registry, key, pid) do
+  #
+  # Only atom keys are named. Building a name from an arbitrary term would create a
+  # new atom per distinct key, and atoms are never garbage collected. Other keys
+  # register normally, they just don't get a local name.
+  defp register_local_name(registry, key, pid) when is_atom(key) do
     name = local_name(registry, key)
 
     if Process.info(pid, :registered_name) == {:registered_name, []} and Process.whereis(name) == nil do
@@ -150,10 +154,14 @@ defmodule Elsa.ElsaRegistry do
     end
   end
 
-  defp unregister_local_name(registry, key, pid) do
+  defp register_local_name(_registry, _key, _pid), do: :ok
+
+  defp unregister_local_name(registry, key, pid) when is_atom(key) do
     name = local_name(registry, key)
     if Process.whereis(name) == pid, do: Process.unregister(name)
   end
+
+  defp unregister_local_name(_registry, _key, _pid), do: :ok
 
   defp local_name(registry, key), do: :"#{registry}.#{key}"
 

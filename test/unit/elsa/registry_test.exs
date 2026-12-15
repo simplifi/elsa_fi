@@ -48,6 +48,17 @@ defmodule Elsa.ElsaRegistryTest do
     assert Process.whereis(:already_named) == pid
   end
 
+  test "registers non-atom keys without giving the process a local name" do
+    {:ok, pid} = Agent.start_link(fn -> :ok end)
+
+    assert :yes == ElsaRegistry.register_name({@registry, {:tuple, "key"}}, pid)
+    assert ElsaRegistry.whereis_name({@registry, {:tuple, "key"}}) == pid
+    assert Process.info(pid, :registered_name) == {:registered_name, []}
+
+    assert :ok == ElsaRegistry.unregister_name({@registry, {:tuple, "key"}})
+    assert ElsaRegistry.whereis_name({@registry, {:tuple, "key"}}) == :undefined
+  end
+
   test "registers and lookups pids by name" do
     Agent.start_link(fn -> :agent_value end, name: {:via, ElsaRegistry, {@registry, :agent}})
 
