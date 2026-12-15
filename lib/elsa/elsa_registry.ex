@@ -149,8 +149,12 @@ defmodule Elsa.ElsaRegistry do
   defp register_local_name(registry, key, pid) when is_atom(key) do
     name = local_name(registry, key)
 
-    if Process.info(pid, :registered_name) == {:registered_name, []} and Process.whereis(name) == nil do
-      Process.register(pid, name)
+    try do
+      if Process.info(pid, :registered_name) == {:registered_name, []} and Process.whereis(name) == nil do
+        Process.register(pid, name)
+      end
+    rescue
+      ArgumentError -> :ok
     end
   end
 
