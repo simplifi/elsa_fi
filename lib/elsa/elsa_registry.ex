@@ -162,6 +162,7 @@ defmodule Elsa.ElsaRegistry do
 
   defp unregister_local_name(registry, key, pid) when is_atom(key) do
     name = local_name(registry, key)
+
     try do
       if Process.whereis(name) == pid, do: Process.unregister(name)
     rescue
